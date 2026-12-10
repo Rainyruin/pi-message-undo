@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-	type AgentSession, CURRENT_SESSION_VERSION, type ExtensionAPI, type ExtensionContext, type FileEntry,
-	InteractiveMode, type KeybindingsManager, type SessionEntry, SessionManager, VERSION,
+import * as Pi from "@earendil-works/pi-coding-agent";
+import type {
+	AgentSession, ExtensionAPI, ExtensionContext, FileEntry, KeybindingsManager, SessionEntry, SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { contentText, type ImageContent } from "@earendil-works/pi-ai";
 import { type EditorComponent, isKeyRelease, matchesKey, type TUI } from "@earendil-works/pi-tui";
@@ -12,12 +12,15 @@ const WIDGET = "message-undo";
 const DEQUEUE = "app.message.dequeue";
 const CONSUME = { consume: true };
 
-// Pi 1.8.0 has no extension API for physical deletion or transcript redraw.
-type LiveSession = Pick<AgentSession, "prompt" | "sessionManager" | "refreshContext" | "isBashRunning"> & {
-	_promptPreflightCount: number;
-	_isEmittingAgentSettled: boolean;
-	_startRun: (...args: unknown[]) => Promise<void>;
-};
+// Pi does not expose physical deletion or transcript redraw through the extension API.
+type LiveSession = Pick<AgentSession, "prompt" | "sessionManager" | "refreshContext" | "isBashRunning" | "isStreaming"> &
+	Partial<Pick<AgentSession, "subscribe">> & {
+		_promptPreflightCount: number;
+		_isEmittingAgentSettled: boolean;
+		_agentRunAbortRequested?: boolean;
+		_queuePrompt: (...args: unknown[]) => Promise<void>;
+		_startRun: (...args: unknown[]) => Promise<void>;
+	};
 type Host = {
 	session: LiveSession;
 	editor: EditorComponent;
@@ -67,7 +70,7 @@ function prune(manager: SessionManager, id: string, leaf: string): SessionEntry[
 	const header = manager.getHeader();
 	const branch = manager.getBranch();
 	const cut = branch.findIndex((entry) => entry.id === id);
-	if (!header || header.version !== CURRENT_SESSION_VERSION || header.id !== manager.getSessionId() ||
+	if (!header || header.version !== Pi.CURRENT_SESSION_VERSION || header.id !== manager.getSessionId() ||
 		manager.getLeafId() !== leaf || cut < 0) {
 		throw new Error("Session changed; cancel and recall the message again");
 	}
@@ -88,7 +91,7 @@ function prune(manager: SessionManager, id: string, leaf: string): SessionEntry[
 	}
 
 	// Build the new indexes with Pi, then swap only the tree state (keep the live manager, file and ID).
-	const next = SessionManager.inMemory(manager.getCwd(), undefined, [header, ...kept]);
+	const next = Pi.SessionManager.inMemory(manager.getCwd(), undefined, [header, ...kept]);
 	const parent = branch[cut]!.parentId;
 	if (parent === null) next.resetLeaf();
 	else next.branch(parent);
@@ -131,12 +134,16 @@ function bind(host: Host, ctx: ExtensionContext) {
 	const ui = ctx.ui;
 	type Edit = { editor: EditorComponent; restore: () => void; sending: boolean };
 	let edit: Edit | undefined;
+	let pending: { editor: EditorComponent; id: string } | undefined;
+	const latestUser = () => manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "user");
 	const queued = () => {
 		const { steering, followUp } = host.getAllQueuedMessages();
 		return steering.length > 0 || followUp.length > 0;
 	};
 	const idle = () => host.session === session && ctx.isIdle() && !session.isBashRunning &&
 		session._promptPreflightCount === 0 && !session._isEmittingAgentSettled && !queued();
+	const editorReady = (editor: EditorComponent) => host.session === session && host.editor === editor &&
+		host.renderer.getFocusedComponent() === editor && ui.getEditorText().length === 0;
 	function finish() {
 		if (!edit) return;
 		edit.restore();
@@ -144,26 +151,11 @@ function bind(host: Host, ctx: ExtensionContext) {
 		ui.setWidget(WIDGET, undefined);
 	}
 
-	const unlisten = ui.onTerminalInput((data) => {
-		const { editor, keybindings } = host;
-		if (host.renderer.getFocusedComponent() !== editor || isKeyRelease(data)) return;
-		if (edit && edit.editor !== editor) finish();
-		if (edit && matchesKey(data, "escape")) {
-			finish();
-			ui.setEditorText("");
-			return CONSUME;
-		}
-		const recall = keybindings.matches(data, DEQUEUE);
-		if (recall && queued()) {
-			finish();
-			return; // Let the native editor handle dequeue.
-		}
-		if (edit && (recall || keybindings.matches(data, "app.message.followUp") ||
-			(edit.sending && keybindings.matches(data, "tui.input.submit")))) return CONSUME;
-		if (!recall || !idle() || ui.getEditorText().length !== 0 || !editor.onSubmit) return;
-		const previous = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "user");
+	function recallPrevious(editor: EditorComponent, expectedId?: string) {
+		const previous = latestUser();
 		const leaf = manager.getLeafId();
-		if (!leaf || previous?.type !== "message" || previous.message.role !== "user") return;
+		if (!leaf || previous?.type !== "message" || previous.message.role !== "user" ||
+			(expectedId !== undefined && previous.id !== expectedId) || !editor.onSubmit) return;
 		const id = previous.id;
 		const leafId = leaf;
 		const content = previous.message.content;
@@ -225,14 +217,59 @@ function bind(host: Host, ctx: ExtensionContext) {
 		ui.setEditorText(text);
 		ui.setWidget(WIDGET, [`${host.getAppKeyDisplay(DEQUEUE)} · Editing previous message`]);
 		return CONSUME;
+	}
+
+	const unsubscribe = typeof session.subscribe === "function" ? session.subscribe((event) => {
+		if (event.type !== "agent_settled" || !pending) return;
+		const request = pending;
+		// The session emits this after its extension handlers, but still inside the settle guard.
+		queueMicrotask(() => {
+			if (pending !== request) return;
+			pending = undefined;
+			if (event.aborted && !edit && idle() && editorReady(request.editor)) {
+				recallPrevious(request.editor, request.id);
+			}
+		});
+	}) : undefined;
+
+	const unlisten = ui.onTerminalInput((data) => {
+		const { editor, keybindings } = host;
+		if (isKeyRelease(data)) return;
+		pending = undefined;
+		if (host.renderer.getFocusedComponent() !== editor) return;
+		if (edit && edit.editor !== editor) finish();
+		if (edit && matchesKey(data, "escape")) {
+			finish();
+			ui.setEditorText("");
+			return CONSUME;
+		}
+		const recall = keybindings.matches(data, DEQUEUE);
+		if (recall && queued()) {
+			finish();
+			return; // Let the native editor handle dequeue.
+		}
+		if (edit && (recall || keybindings.matches(data, "app.message.followUp") ||
+			(edit.sending && keybindings.matches(data, "tui.input.submit")))) return CONSUME;
+		if (!recall || !editorReady(editor) || !editor.onSubmit) return;
+		if (idle()) return recallPrevious(editor);
+		// Keep one recall after a real interrupt, not after ordinary streaming or queue activity.
+		if (unsubscribe && session._agentRunAbortRequested === true && !session.isBashRunning &&
+			(session.isStreaming || session._isEmittingAgentSettled)) {
+			const previous = latestUser();
+			if (previous) {
+				pending = { editor, id: previous.id };
+				return CONSUME;
+			}
+		}
 	});
-	return () => { unlisten(); finish(); };
+	return () => { pending = undefined; unsubscribe?.(); unlisten(); finish(); };
 }
 
 function getHost(ctx: ExtensionContext): Host | undefined {
 	// Setting expansion to its current value is a synchronous native no-op. Use it only to
 	// locate the live TUI instance, without leaving a process-wide patch in place.
-	const prototype = InteractiveMode.prototype;
+	const prototype = Pi.InteractiveMode?.prototype;
+	if (!prototype || typeof ctx.ui.setToolsExpanded !== "function" || typeof ctx.ui.getToolsExpanded !== "function") return;
 	const key = "setToolsExpanded";
 	const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
 	if (!descriptor?.configurable || typeof descriptor.value !== "function") return;
@@ -243,22 +280,36 @@ function getHost(ctx: ExtensionContext): Host | undefined {
 	} });
 	try {
 		ctx.ui.setToolsExpanded(ctx.ui.getToolsExpanded());
+	} catch {
+		return;
 	} finally {
 		Object.defineProperty(prototype, key, descriptor);
 	}
 	return host;
 }
 
+function canBind(host: Host | undefined, ctx: ExtensionContext): host is Host {
+	const session = host?.session;
+	return !!host && !!session && session.sessionManager === ctx.sessionManager &&
+		typeof Pi.SessionManager?.inMemory === "function" && typeof Pi.CURRENT_SESSION_VERSION === "number" &&
+		typeof ctx.isIdle === "function" && typeof ctx.ui.onTerminalInput === "function" &&
+		typeof host.renderer?.getFocusedComponent === "function" && typeof host.keybindings?.matches === "function" &&
+		typeof host.getAllQueuedMessages === "function" && typeof host.getAppKeyDisplay === "function" &&
+		typeof host.rebuildChatFromMessages === "function" && typeof host.footer?.invalidate === "function" &&
+		typeof session.prompt === "function" && typeof session.refreshContext === "function" &&
+		typeof session._startRun === "function" && typeof session._queuePrompt === "function" &&
+		typeof session._promptPreflightCount === "number" && typeof session._isEmittingAgentSettled === "boolean";
+}
+
 export default function messageUndo(pi: ExtensionAPI) {
-	if (VERSION !== "1.8.0") return;
 	let cleanup: (() => void) | undefined;
 	pi.on("session_start", (_event, ctx) => {
+		cleanup?.();
+		cleanup = undefined;
 		if (ctx.mode !== "tui") return;
 		const host = getHost(ctx);
-		if (host?.session.sessionManager === ctx.sessionManager && typeof host.rebuildChatFromMessages === "function" &&
-			typeof host.getAppKeyDisplay === "function" && typeof host.session._startRun === "function") {
-			cleanup = bind(host, ctx);
-		}
+		if (canBind(host, ctx)) cleanup = bind(host, ctx);
+		else ctx.ui.notify("Message Undo disabled: required Pi editor or session hooks are unavailable", "warning");
 	});
 	pi.on("session_shutdown", () => { cleanup?.(); cleanup = undefined; });
 }
