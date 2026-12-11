@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -87,12 +87,25 @@ function submit(pi, text, replacement = false) {
 	const settled = nextEvent(pi.session, event => event.type === "agent_settled");
 	// One iteration of the native input loop (replacements run directly from the editor hook).
 	const running = replacement ? undefined : pi.mode.getUserInput().then(input => pi.session.prompt(input));
-	pi.mode.editor.setText(text);
+	if (text !== undefined) pi.mode.editor.setText(text);
 	pi.press("\r");
 	return Promise.all([settled, running]).then(async ([event]) => {
 		// The replacement hook cleans up after Pi returns from its settled notification.
 		if (replacement) await setImmediate();
 		return event;
+	});
+}
+
+function nextError(mode) {
+	const notify = mode.showExtensionNotify;
+	return new Promise(resolve => {
+		mode.showExtensionNotify = function (message, type) {
+			if (type === "error") {
+				mode.showExtensionNotify = notify;
+				resolve(message);
+			}
+			return notify.call(this, message, type);
+		};
 	});
 }
 
@@ -168,7 +181,8 @@ const workTool = executed => api => api.registerTool({
 		return { content: [{ type: "text", text: "work completed" }] };
 	},
 });
-const callWork = () => fauxAssistantMessage(fauxToolCall("record_work", {}, { id: "work-1" }), { stopReason: "toolUse" });
+const callWork = (id = "work-1") => fauxAssistantMessage(fauxToolCall("record_work", {}, { id }), { stopReason: "toolUse" });
+const contextUsers = messages => messages.filter(m => m.role === "user").map(m => contentText(m.content, ""));
 
 test("startup failure before the replacement is recorded preserves the original", { timeout: 15_000 }, async t => {
 	const pi = await openPi(t);
@@ -176,17 +190,12 @@ test("startup failure before the replacement is recorded preserves the original"
 	await submit(pi, "original message");
 	const file = pi.session.sessionFile;
 	const before = readFileSync(file, "utf8");
-	const failure = Promise.withResolvers();
-	const notify = pi.mode.showExtensionNotify.bind(pi.mode);
-	pi.mode.showExtensionNotify = (message, type) => {
-		if (type === "error") failure.resolve(message);
-		notify(message, type);
-	};
+	const failure = nextError(pi.mode);
 	pi.session._prepareRun = async () => { throw new Error("startup failure"); };
 	pi.press(ALT_Q);
 	pi.mode.editor.setText("replacement draft");
 	pi.press("\r");
-	assert.match(await failure.promise, /startup failure/);
+	assert.match(await failure, /startup failure/);
 	assert.equal(readFileSync(file, "utf8"), before);
 	assert.deepEqual(userMessages(pi.manager), ["original message"]);
 	assert.equal(pi.mode.editor.getText(), "replacement draft");
@@ -258,13 +267,209 @@ test("a disconnect after a completed tool resumes with the original user and too
 	assert.equal(pi.mode.editor.getText(), "the original task");
 	await submit(pi, "the original task", true);
 	assert.equal(executions, 1);
-	assert.deepEqual(resumedContext.filter(message => message.role === "user").map(message => contentText(message.content, "")), ["the original task"]);
+	assert.deepEqual(contextUsers(resumedContext), ["the original task"]);
 	assert.ok(resumedContext.some(message => message.role === "toolResult" && message.toolCallId === "work-1"));
 	const reopened = SessionManager.open(pi.session.sessionFile);
 	assert.deepEqual(userMessages(reopened), ["the original task"]);
 	assert.deepEqual(reopened.getEntry(result.id), result);
 	assert.equal(failedEntries(reopened).length, 0);
 });
+
+test("a second disconnect recalls the edited instruction and can resume with the original text again", { timeout: 15_000 }, async t => {
+	let executions = 0;
+	const pi = await openPi(t, false, { extensions: [workTool(() => executions++)] });
+	const requests = [];
+	const capture = response => ({ messages }) => {
+		requests.push(messages);
+		return response;
+	};
+	pi.faux.setResponses([callWork(), disconnect(), disconnect(), capture(disconnect()), disconnect(),
+		capture(disconnect()), disconnect(), capture(fauxAssistantMessage("Done"))]);
+	const original = "task A", revised = "task B\n  keep indentation";
+	await submit(pi, original);
+	const user = pi.manager.getBranch().find(e => e.type === "message" && e.message.role === "user");
+	pi.press(ALT_Q);
+	await submit(pi, revised, true);
+	const file = pi.session.sessionFile;
+	const before = readFileSync(file);
+	pi.press(ALT_Q);
+	assert.equal(pi.mode.editor.getText(), revised);
+	pi.press(ESC);
+	assert.deepEqual(readFileSync(file), before);
+	pi.press(ALT_Q);
+	await submit(pi, undefined, true);
+	assert.equal(pi.manager.getBranch().filter(e => e.type === "context_edit" && e.targetId === user.id).length, 1);
+	pi.press(ALT_Q);
+	assert.equal(pi.mode.editor.getText(), revised);
+	await submit(pi, original, true);
+	assert.deepEqual(requests.map(contextUsers), [[revised], [revised], [original]]);
+	assert.ok(requests.every(messages => messages.some(m => m.role === "toolResult" && m.toolCallId === "work-1")));
+	assert.equal(executions, 1);
+	const reopened = SessionManager.open(file);
+	assert.deepEqual(reopened.getEntry(user.id), user);
+	assert.deepEqual(userMessages(reopened), [original]);
+	assert.equal(failedEntries(reopened).length, 0);
+});
+
+for (const failureAt of ["context edit write", "continue", "continue after selection"]) {
+	test(`resume startup failure at ${failureAt} rolls back only preparation and Enter retries the draft`, { timeout: 15_000 }, async t => {
+		let executions = 0, resumedContext;
+		const pi = await openPi(t, false, { extensions: [workTool(() => executions++)] });
+		pi.faux.setResponses([callWork(), disconnect(), disconnect(), ({ messages }) => {
+			resumedContext = messages;
+			return fauxAssistantMessage("Done");
+		}]);
+		await submit(pi, "task A");
+		const file = pi.session.sessionFile, before = readFileSync(file, "utf8"), leaf = pi.manager.getLeafId();
+		const append = pi.manager.appendContextEdit;
+		let selection;
+		const hook = failureAt === "context edit write"
+			? t.mock.method(pi.manager, "appendContextEdit", function (id, replacement) {
+				if (replacement !== null) throw new Error("injected context edit write failure");
+				return append.call(this, id, replacement);
+			})
+			: t.mock.method(pi.session.agent, "continue", async () => {
+				if (failureAt === "continue after selection") selection = pi.manager.appendThinkingLevelChange("low");
+				throw new Error("injected continue failure");
+			});
+		const failure = nextError(pi.mode);
+		pi.press(ALT_Q);
+		pi.mode.editor.setText("task B");
+		pi.press("\r");
+		assert.match(await failure, /Not sent; original message kept: injected/);
+		hook.mock.restore();
+		assert.equal(pi.mode.editor.getText(), "task B");
+		const reopened = SessionManager.open(file);
+		assert.equal(pi.manager.getLeafId(), selection ?? leaf);
+		assert.equal(reopened.getLeafId(), selection ?? leaf);
+		if (selection) assert.equal(reopened.getEntry(selection).parentId, leaf);
+		assert.equal(readFileSync(file, "utf8"), before + (selection ? `${JSON.stringify(reopened.getEntry(selection))}\n` : ""));
+		await submit(pi, undefined, true);
+		assert.deepEqual(contextUsers(resumedContext), ["task B"]);
+		assert.ok(resumedContext.some(m => m.role === "toolResult" && m.toolCallId === "work-1"));
+		assert.deepEqual(userMessages(SessionManager.open(file)), ["task A"]);
+		assert.equal(executions, 1);
+	});
+}
+
+test("an error after resumed tool work cannot roll back that work or its instruction", { timeout: 15_000 }, async t => {
+	let executions = 0;
+	const pi = await openPi(t, false, { extensions: [workTool(() => executions++)] });
+	pi.faux.setResponses([callWork(), disconnect(), disconnect(), callWork("work-2"), fauxAssistantMessage("Both tools finished")]);
+	await submit(pi, "task A");
+	const run = pi.session.agent.continue;
+	t.mock.method(pi.session.agent, "continue", async function () {
+		await run.call(this);
+		throw new Error("injected error after output");
+	});
+	const failure = nextError(pi.mode);
+	pi.press(ALT_Q);
+	await submit(pi, "task B", true);
+	assert.match(await failure, /history kept.*error after output/);
+	const reopened = SessionManager.open(pi.session.sessionFile);
+	const { messages } = reopened.buildSessionContext();
+	assert.deepEqual(contextUsers(messages), ["task B"]);
+	assert.deepEqual(userMessages(reopened), ["task A"]);
+	assert.deepEqual(messages.filter(m => m.role === "toolResult").map(m => m.toolCallId), ["work-1", "work-2"]);
+	assert.equal(executions, 2);
+});
+
+test("failed resume rollback never overwrites an externally changed file or resends the draft", { timeout: 15_000 }, async t => {
+	const pi = await openPi(t, false, { extensions: [workTool(noop)] });
+	pi.faux.setResponses([callWork(), disconnect(), disconnect()]);
+	await submit(pi, "task A");
+	const file = pi.session.sessionFile;
+	let changed;
+	t.mock.method(pi.session.agent, "continue", async () => {
+		changed = readFileSync(file, "utf8") + '{"external":true}\n';
+		writeFileSync(file, changed);
+		throw new Error("startup failed");
+	});
+	const failure = nextError(pi.mode);
+	pi.press(ALT_Q);
+	pi.mode.editor.setText("task B");
+	pi.press("\r");
+	assert.match(await failure, /Could not roll back resume:.*Session file differs/);
+	assert.equal(pi.mode.editor.getText(), "task B");
+	const retry = nextError(pi.mode);
+	pi.press("\r");
+	assert.match(await retry, /Session changed/);
+	assert.equal(readFileSync(file, "utf8"), changed);
+	assert.deepEqual(userMessages(pi.manager), ["task A"]);
+});
+
+test("recall follows branch-local edits, omissions and revised attachments", { timeout: 15_000 }, async t => {
+	const pi = await openPi(t);
+	let sent;
+	pi.faux.setResponses([fauxAssistantMessage("Old"), ({ messages }) => {
+		sent = messages.findLast(m => m.role === "user").content;
+		return fauxAssistantMessage("New");
+	}]);
+	await submit(pi, "original");
+	const user = pi.manager.getBranch().find(e => e.type === "message" && e.message.role === "user");
+	const leaf = pi.manager.getLeafId();
+	const hidden = pi.manager.appendContextEdit(user.id, null);
+	pi.press(ALT_Q);
+	assert.equal(pi.mode.editor.getText(), "");
+	pi.manager.branch(leaf);
+	pi.press(ALT_Q);
+	assert.equal(pi.mode.editor.getText(), "original");
+	pi.press(ESC);
+	pi.manager.branch(hidden);
+	const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC" };
+	pi.manager.appendContextEdit(user.id, { content: [{ type: "text", text: "revised" }, image] });
+	pi.press(ALT_Q);
+	assert.equal(pi.mode.editor.getText(), "revised");
+	await submit(pi, "replacement", true);
+	assert.equal(contentText(sent, ""), "replacement");
+	assert.deepEqual(sent.filter(part => part.type === "image"), [image]);
+	assert.deepEqual(userMessages(SessionManager.open(pi.session.sessionFile)), ["replacement"]);
+});
+
+test("replacement refuses to delete another branch's ancestor", { timeout: 15_000 }, async t => {
+	const pi = await openPi(t);
+	pi.faux.setResponses([fauxAssistantMessage("Old")]);
+	await submit(pi, "original");
+	const leaf = pi.manager.getLeafId();
+	const other = pi.manager.appendCustomEntry("other-branch", { keep: true });
+	pi.manager.branch(leaf);
+	const file = pi.session.sessionFile, before = readFileSync(file);
+	const failure = nextError(pi.mode);
+	pi.press(ALT_Q);
+	pi.mode.editor.setText("replacement");
+	pi.press("\r");
+	assert.match(await failure, /Other history depends on this turn/);
+	assert.deepEqual(readFileSync(file), before);
+	assert.equal(pi.manager.getEntry(other).parentId, leaf);
+	assert.equal(pi.mode.editor.getText(), "replacement");
+});
+
+for (const format of ["noncanonical", "changed", "malformed", "hard-linked"]) {
+	test(`session cleanup with ${format} JSONL`, { timeout: 15_000 }, async t => {
+		const pi = await openPi(t);
+		pi.faux.setResponses([fauxAssistantMessage("Old"), fauxAssistantMessage("New")]);
+		await submit(pi, "old question");
+		const file = pi.session.sessionFile;
+		const original = readFileSync(file, "utf8");
+		const end = original.indexOf("\n"), header = original.slice(0, end);
+		const firstLine = format === "noncanonical" ? `  ${header}\r` : format === "malformed" ? "{" :
+			format === "changed" ? JSON.stringify({ ...JSON.parse(header), external: true }) : header;
+		const before = firstLine + original.slice(end);
+		if (format === "hard-linked") linkSync(file, `${file}.link`);
+		else writeFileSync(file, before);
+		const failure = format === "noncanonical" ? undefined : nextError(pi.mode);
+		pi.press(ALT_Q);
+		await submit(pi, "replacement", true);
+		if (failure) {
+			assert.match(await failure, /Could not clean up old records/);
+			assert.ok(readFileSync(file, "utf8").startsWith(before));
+			assert.deepEqual(userMessages(pi.manager), ["old question", "replacement"]);
+		} else {
+			assert.ok(readFileSync(file, "utf8").startsWith(`${firstLine}\n`));
+			assert.deepEqual(userMessages(SessionManager.open(file)), ["replacement"]);
+		}
+	});
+}
 
 test("Alt+Q during compaction after retry failure preserves the compaction and tool results", { timeout: 15_000 }, async t => {
 	let executions = 0;

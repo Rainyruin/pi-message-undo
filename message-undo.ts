@@ -7,7 +7,7 @@ import type {
 	KeybindingsManager, SessionEntry, SessionHeader, SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { contentText, type ImageContent } from "@earendil-works/pi-ai";
-import { type EditorComponent, isKeyRelease, matchesKey, type TUI } from "@earendil-works/pi-tui";
+import { type Component, type EditorComponent, isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 const WIDGET = "message-undo";
 const DEQUEUE = "app.message.dequeue";
@@ -22,8 +22,10 @@ function replaceFile(file: string, before: FileEntry[], kept: SessionEntry[]) {
 	const lines = new TextDecoder("utf-8", { fatal: true }).decode(original).split("\n").filter((line) => line.trim());
 	let matches = false;
 	try {
-		matches = lines.length === before.length &&
-			lines.every((line, i) => JSON.stringify(JSON.parse(line)) === JSON.stringify(before[i]));
+		matches = lines.length === before.length && lines.every((line, i) => {
+			const expected = JSON.stringify(before[i]);
+			return line === expected || JSON.stringify(JSON.parse(line)) === expected;
+		});
 	} catch { /* Malformed JSONL must not be rewritten. */ }
 	if (!matches) throw new Error("Session file differs from the loaded session");
 	const keep = new Map(kept.map((entry) => [entry.id, entry]));
@@ -87,7 +89,7 @@ function prune(adapter: PiAdapter, removed: Set<string>, repairBranch = false) {
 		return id;
 	};
 	// Only reconnect the active branch around omitted failures. Other branches stay untouched.
-	const kept = checkRemoval(entries.map((entry) => {
+	const kept = checkRemoval(repairBranch ? entries.map((entry) => {
 		if (!active.has(entry.id) || removed.has(entry.id)) return entry;
 		const parentId = parent(entry.parentId);
 		if (entry.type === "compaction" && removed.has(entry.firstKeptEntryId)) {
@@ -96,7 +98,7 @@ function prune(adapter: PiAdapter, removed: Set<string>, repairBranch = false) {
 			if (index >= 0 && firstKept) return { ...entry, parentId, firstKeptEntryId: firstKept.id };
 		}
 		return parentId === entry.parentId ? entry : { ...entry, parentId };
-	}), removed);
+	}) : entries, removed);
 
 	adapter.replaceSessionEntries(header, entries, kept, parent(manager.getLeafId()));
 	return kept;
@@ -129,7 +131,7 @@ type LiveSession = Pick<AgentSession, "agent" | "prompt" | "sessionManager" | "r
 type Host = {
 	session: LiveSession;
 	editor: EditorComponent;
-	renderer: Pick<TUI, "getFocusedComponent">;
+	renderer: { getFocusedComponent(): Component | null };
 	keybindings: KeybindingsManager;
 	footer: { invalidate(): void };
 	getAllQueuedMessages(): { steering: string[]; followUp: string[] };
@@ -307,7 +309,7 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 	type Edit = { editor: EditorComponent; restore: () => void; sending: boolean };
 	let edit: Edit | undefined;
 	let pending: { editor: EditorComponent; id: string } | undefined;
-	const latestUser = () => manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "user");
+	const latestUser = (branch = manager.getBranch()) => branch.findLast((entry) => entry.type === "message" && entry.message.role === "user");
 	const editorReady = (editor: EditorComponent) => adapter.isCurrentSession() && adapter.editor === editor &&
 		adapter.hasFocus(editor) && ui.getEditorText().length === 0;
 	function finish() {
@@ -318,13 +320,16 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 	}
 
 	function recallPrevious(editor: EditorComponent, expectedId?: string) {
-		const previous = latestUser();
-		const leaf = manager.getLeafId();
-		if (!leaf || previous?.type !== "message" || previous.message.role !== "user" ||
+		const branch = manager.getBranch();
+		const previous = latestUser(branch);
+		let leafId = manager.getLeafId();
+		if (!leafId || previous?.type !== "message" || previous.message.role !== "user" ||
 			(expectedId !== undefined && previous.id !== expectedId) || !editor.onSubmit) return;
-		const id = previous.id;
-		const leafId = leaf;
-		const content = previous.message.content;
+		const { id, parentId } = previous;
+		const raw = previous.message.content;
+		// Context edits keep the original user ID. Stop looking when we reach that user.
+		const revision = branch.findLast(e => e.id === id || (e.type === "context_edit" && e.targetId === id));
+		const content = revision?.type === "context_edit" ? revision.replacement?.content : raw;
 		if (typeof content !== "string" && !Array.isArray(content)) return;
 		const text = contentText(content, "");
 		const images = typeof content === "string" ? undefined : content.filter((part): part is ImageContent => part.type === "image");
@@ -348,6 +353,7 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 			current.sending = true;
 			let started = false, completed = false;
 			let originalIds: Set<string> | undefined;
+			let resumeEdits: Set<string> | undefined;
 			let user: AgentMessage | undefined;
 			const recorded = () => user !== undefined && manager.getEntries().some((entry) => entry.type === "message" && entry.message === user);
 			try {
@@ -363,7 +369,8 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 						throw new Error("The editor or session changed during submission");
 					}
 					if (resume) {
-						// Keep raw history until the run has started. Pi already omitted earlier retry attempts.
+						// Track only edits written by this attempt, even if a later append fails.
+						resumeEdits = new Set<string>();
 						const attempts = [...removed];
 						const edits = new Map<string, boolean>();
 						for (const entry of turn) {
@@ -372,16 +379,17 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 							if (entry.replacement === null) removed.add(entry.id);
 						}
 						for (const attempt of attempts) {
-							if (!edits.get(attempt)) removed.add(manager.appendContextEdit(attempt, null));
+							if (!edits.get(attempt)) resumeEdits.add(manager.appendContextEdit(attempt, null));
 						}
-						if (replacement.trim() !== text.trim()) manager.appendContextEdit(id, {
+						for (const omission of resumeEdits) removed.add(omission);
+						if (replacement.trim() !== text.trim()) resumeEdits.add(manager.appendContextEdit(id, {
 							content: [{ type: "text", text: replacement }, ...(images ?? [])],
-						});
+						}));
 					} else {
 						const entries = manager.getEntries();
 						checkRemoval(entries, removed);
 						// Branch in memory first. Never erase the old turn before Pi has persisted its replacement.
-						setLeaf(manager, previous.parentId);
+						setLeaf(manager, parentId);
 						originalIds = new Set(entries.map((entry) => entry.id));
 					}
 					started = true;
@@ -395,15 +403,33 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 				const kept = prune(adapter, removed, resume);
 				if (resume) adapter.redraw();
 				else {
-					const old = text.trim();
+					const old = contentText(raw ?? "", "").trim();
 					adapter.removeHistoryEntry(editor, old, () => kept.some((entry) => entry.type === "message" &&
 						entry.message.role === "user" && contentText(entry.message.content ?? "", "").trim() === old));
 					editor.addToHistory?.(replacement);
 				}
 			} catch (error) {
-				const persisted = recorded();
 				if (!adapter.isCurrentSession()) return;
-				if (originalIds && !persisted) {
+				const persisted = recorded();
+				if (resumeEdits && !completed) {
+					const staged = resumeEdits;
+					// Only our edits and Pi's startup model/thinking selection may follow the old leaf.
+					const boundary = manager.getBranch().findLast(e => e.id === leafId ||
+						(!staged.has(e.id) && e.type !== "model_change" && e.type !== "thinking_level_change"));
+					if (boundary?.id !== leafId) {
+						ui.notify(`Resume changed the session; history kept: ${String(error)}`, "error");
+						return;
+					}
+					try {
+						if (staged.size) prune(adapter, staged, true);
+						leafId = manager.getLeafId();
+						adapter.redraw();
+					} catch (rollbackError) {
+						if (!edit && editorReady(editor)) showDraft(draft);
+						ui.notify(`Could not roll back resume: ${String(rollbackError)}`, "error");
+						return;
+					}
+				} else if (originalIds && !persisted) {
 					const added = manager.getBranch().filter((entry) => !originalIds!.has(entry.id));
 					if (!added.some((entry) => progress(entry) || (entry.type === "message" && entry.message.role === "user"))) {
 						setLeaf(manager, leafId);
