@@ -9,7 +9,7 @@ import {
 	createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
 	InteractiveMode, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { contentText, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { contentText, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 
 const root = mkdtempSync(join(tmpdir(), "pi-message-undo-"));
 const extensionPath = fileURLToPath(new URL("../message-undo.ts", import.meta.url));
@@ -59,7 +59,7 @@ async function openPi(t, holdSettle = false, { settings, models, extraPaths = []
 		columns: 100, rows: 30, kittyProtocolActive: false, moveBy: noop, hideCursor: noop, showCursor: noop,
 		clearLine: noop, clearFromCursor: noop, clearScreen: noop, setTitle: noop, setProgress: noop, setProgramStatus: noop,
 	};
-	const mode = new InteractiveMode(runtime, { terminal, tuiMode: "regular" });
+	const mode = new InteractiveMode(runtime, { terminal, tuiMode: settings?.tuiMode ?? "regular" });
 	t.after(async () => {
 		resumeSettle.resolve();
 		await runtime.dispose();
@@ -274,6 +274,42 @@ test("a disconnect after a completed tool resumes with the original user and too
 	assert.deepEqual(reopened.getEntry(result.id), result);
 	assert.equal(failedEntries(reopened).length, 0);
 });
+
+for (const [timing, blank] of [["during finalization", "\n"], ["after settling", " "]]) {
+	test(`thinking disconnect and three failed retries: one Alt+Q ${timing} ignores whitespace`, { timeout: 15_000 }, async t => {
+		let executions = 0, resumed;
+		const pi = await openPi(t, false, {
+			settings: { tuiMode: "fullscreen", retry: { maxRetries: 3, baseDelayMs: 1 } },
+			extensions: [workTool(() => executions++)],
+		});
+		pi.faux.setResponses([
+			callWork(),
+			fauxAssistantMessage(fauxThinking("In progress"), {
+				stopReason: "error", errorMessage: "terminated: other side closed (UND_ERR_SOCKET)",
+			}),
+			disconnect(), disconnect(), disconnect(),
+			({ messages }) => { resumed = messages; return fauxAssistantMessage("Done"); },
+		]);
+		const thinking = nextEvent(pi.session, e => e.type === "message_update" && e.assistantMessageEvent.type === "thinking_start");
+		const failed = nextEvent(pi.session, e => e.type === "auto_retry_end" && !e.success);
+		const task = "开发任务\n  保留已完成的工作";
+		const run = submit(pi, task);
+		await thinking;
+		pi.press(blank);
+		assert.equal(pi.mode.editor.getText(), blank);
+		assert.equal((await failed).attempt, 3);
+		if (timing === "after settling") await run;
+		pi.press(ALT_Q);
+		await run;
+		assert.doesNotMatch(pi.mode.chatContainer.render(160).join("\n"), /No queued messages to restore/);
+		assert.equal(pi.mode.editor.getText(), task);
+		await submit(pi, undefined, true);
+		assert.deepEqual(contextUsers(resumed), [task]);
+		assert.ok(resumed.some(m => m.role === "toolResult" && m.toolCallId === "work-1"));
+		assert.equal(executions, 1);
+		assert.equal(failedEntries(SessionManager.open(pi.session.sessionFile)).length, 0);
+	});
+}
 
 test("a second disconnect recalls the edited instruction and can resume with the original text again", { timeout: 15_000 }, async t => {
 	let executions = 0;

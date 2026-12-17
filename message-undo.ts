@@ -310,8 +310,9 @@ function bind(adapter: PiAdapter, ctx: ExtensionContext) {
 	let edit: Edit | undefined;
 	let pending: { editor: EditorComponent; id: string } | undefined;
 	const latestUser = (branch = manager.getBranch()) => branch.findLast((entry) => entry.type === "message" && entry.message.role === "user");
+	// Pi trims input on submit, so a stray space or newline isn't a draft.
 	const editorReady = (editor: EditorComponent) => adapter.isCurrentSession() && adapter.editor === editor &&
-		adapter.hasFocus(editor) && ui.getEditorText().length === 0;
+		adapter.hasFocus(editor) && !ui.getEditorText().trim();
 	function finish() {
 		if (!edit) return;
 		edit.restore();
